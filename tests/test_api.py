@@ -9,6 +9,9 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+# src.db exige DATABASE_URL al importarse; estos tests no se conectan a Postgres.
+os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:5432/test")
+
 import api
 from schemas import ApproveIn, AskIn
 from src import graph
@@ -22,6 +25,12 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         api._estados_por_thread.clear()
         api._locks_por_thread.clear()
+        api._ventanas.clear()
+        # Sin Postgres: ni se crean tablas al arrancar ni se guardan turnos.
+        for nombre in ("create_db_and_tables", "guardar_turno"):
+            parche = patch.object(api, nombre)
+            parche.start()
+            self.addCleanup(parche.stop)
 
     def test_swagger_includes_message_schema(self):
         with TestClient(api.app) as client:
@@ -71,6 +80,38 @@ class ApiTests(unittest.TestCase):
                 for params in ({}, {"api_key": "incorrecta"}):
                     response = client.post("/ask", params=params, json={"pregunta": "consulta"})
                     self.assertEqual(response.status_code, 401)
+
+    def test_messages_rate_limit_returns_429(self):
+        env = {"API_KEY": "test-key", "RATE_LIMIT_PER_MINUTE": "2"}
+        with patch.dict(os.environ, env), patch.object(api, "obtener_historial_api", return_value=[]):
+            with TestClient(api.app) as client:
+                codigos = [
+                    client.get("/threads/hilo/messages", params={"api_key": "test-key"}).status_code
+                    for _ in range(3)
+                ]
+        self.assertEqual(codigos, [200, 200, 429])
+
+    def test_slow_turn_returns_504(self):
+        def lento(estado, mensaje, thread_id, max_turns):
+            time.sleep(1)
+            return estado
+
+        env = {"API_KEY": "test-key", "ASK_TIMEOUT_SECONDS": "0.2"}
+        with patch.dict(os.environ, env), patch.object(api, "procesar_turno", side_effect=lento):
+            with TestClient(api.app) as client:
+                response = client.post(
+                    "/ask", params={"api_key": "test-key"}, json={"pregunta": "consulta"}
+                )
+        self.assertEqual(response.status_code, 504)
+
+    def test_processed_turn_is_saved(self):
+        estado = crear_estado("consulta")
+        estado.update(respuesta="Respuesta", traza=[{"mensaje": "consulta", "status": "ok"}])
+        with patch.object(api, "procesar_turno", return_value=estado):
+            api.ask(AskIn(pregunta="consulta", thread_id="hilo", auto_aprobar=False))
+        api.guardar_turno.assert_called_once_with(
+            thread_id="hilo", pregunta="consulta", respuesta="Respuesta"
+        )
 
     def test_unknown_approval_does_not_create_state_or_keep_lock(self):
         response = api.approve(ApproveIn(thread_id="desconocido", aprobado=True))
