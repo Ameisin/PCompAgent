@@ -10,6 +10,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 BASE = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 API_KEY = os.getenv("API_KEY", "")
 TIMEOUT_S = 330  # algo más que ASK_TIMEOUT_SECONDS del servicio
+TIMEOUT_HEALTH_S = 90  # el free tier de Render duerme el servicio y despertarlo tarda cerca de un minuto
 
 MENSAJES_ERROR = {
     401: "La API key no es correcta.",
@@ -32,11 +33,13 @@ def llamar(metodo: str, ruta: str, **kwargs) -> dict:
     return r.json()
 
 
-def api_disponible() -> bool:
+def estado_api() -> dict | None:
+    """Devuelve el JSON de /health, o None si la API no responde."""
     try:
-        return requests.get(BASE + "/health", timeout=5).status_code == 200
+        r = requests.get(BASE + "/health", timeout=TIMEOUT_HEALTH_S)
     except requests.RequestException:
-        return False
+        return None
+    return r.json() if r.status_code == 200 else None
 
 
 def enviar_pregunta(pregunta: str) -> None:
@@ -51,8 +54,7 @@ def enviar_pregunta(pregunta: str) -> None:
         return
     st.session_state.thread_id = out["thread_id"]
     st.session_state.pendiente = out["pendiente_hitl"]
-    st.session_state.mensajes.append({"role": "user", "content": pregunta})
-    st.session_state.mensajes.append({"role": "assistant", "content": out["respuesta"]})
+    st.session_state.ultima_respuesta = out["respuesta"]
 
 
 def decidir(aprobado: bool) -> None:
@@ -65,19 +67,33 @@ def decidir(aprobado: bool) -> None:
         st.session_state.error = str(e)
         return
     st.session_state.pendiente = out["pendiente_hitl"]
-    st.session_state.mensajes.append({"role": "assistant", "content": out["respuesta"]})
+    st.session_state.ultima_respuesta = out["respuesta"]
+
+
+def historial() -> list[dict]:
+    """Mensajes del hilo guardados en Postgres (GET /threads/{id}/messages)."""
+    if not st.session_state.thread_id:
+        return []
+    try:
+        return llamar("GET", f"/threads/{st.session_state.thread_id}/messages")
+    except RuntimeError as e:
+        st.session_state.error = str(e)
+        return []
 
 
 # Estado de la sesión del navegador
 st.session_state.setdefault("thread_id", None)
 st.session_state.setdefault("pendiente", False)
-st.session_state.setdefault("mensajes", [])
+st.session_state.setdefault("ultima_respuesta", None)
 st.session_state.setdefault("error", None)
 
 with st.sidebar:
     st.header("Conexión")
-    if api_disponible():
+    with st.spinner("Conectando con la API (si estaba dormida tarda hasta un minuto)..."):
+        salud = estado_api()
+    if salud:
         st.success("API disponible")
+        st.caption(f"Almacenamiento: {salud.get('storage', 'desconocido')}")
     else:
         st.error("API no disponible")
     st.caption(BASE)
@@ -88,7 +104,7 @@ with st.sidebar:
     if st.button("🆕 Nueva conversación"):
         st.session_state.thread_id = None
         st.session_state.pendiente = False
-        st.session_state.mensajes = []
+        st.session_state.ultima_respuesta = None
         st.session_state.error = None
 
 st.title("Asesor de PC")
@@ -97,11 +113,17 @@ pregunta = st.chat_input("Escribe tu pregunta")
 if pregunta:
     enviar_pregunta(pregunta)
 
-# TODO Parte 2: el historial debe venir de GET /threads/{id}/messages.
-# Hasta entonces, se muestra lo de esta sesión del navegador.
-for m in st.session_state.mensajes:
+# El historial sale de Postgres a través de la API, no de la memoria del navegador.
+mensajes = historial()
+for m in mensajes:
     with st.chat_message(m["role"]):
         st.write(m["content"])
+
+# Una respuesta que la API no guarda (por ejemplo, el aviso de max_turns) se enseña igual.
+ultima = st.session_state.ultima_respuesta
+if ultima and (not mensajes or mensajes[-1]["content"] != ultima):
+    with st.chat_message("assistant"):
+        st.write(ultima)
 
 err = st.session_state.pop("error", None)
 if err:
