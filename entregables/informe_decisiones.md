@@ -1,91 +1,181 @@
-# Informe de decisiones - Project Break 2: agente multiagente PCompAgent
+# Informe de decisiones - Project Break 3: PCompAgent publicado
 
-Nuestro agente es un asesor de compra de PC construido sobre el RAG del PB1. A partir del uso y el presupuesto propone piezas reales del catálogo, comprueba compatibilidad y precio, y no cierra el plan hasta que una persona lo aprueba.
+En el PB2 construimos un agente multiagente que monta configuraciones de PC con piezas reales del catálogo y no cierra el plan hasta que una persona lo aprueba. En este PB3 lo hemos sacado de nuestra máquina: el mismo agente responde ahora por una API REST con FastAPI, guarda el historial en PostgreSQL, viaja en una imagen Docker y está desplegado en Render. El front de Streamlit sigue en local y solo habla con esa URL.
 
-Las pruebas que citamos están hechas con Gemini (capa gratuita, modelo `gemini-3.1-flash-lite` para el agente), con un `thread_id` por conversación.
+El informe del PB2 está en `entregables/informe_decisiones_pb2.md`.
 
-## 1. Grafo: por qué estos especialistas y este momento HITL
+**URL del servicio:** https://pcompagent.onrender.com (Swagger en `/docs`, estado en `/health`).
+
+## 1. Sistema desplegado
 
 ```text
-START -> supervisor --+-- requisitos ---+
-                      +-- componentes --+--> supervisor -> ...
-                      +-- sintetizar ---+
-                FINISH --+-- aplicar (pausa HITL) -> END
-                         +-- END (faltan presupuesto o uso)
+Front Streamlit (front/streamlit.py, en nuestro PC)
+   |  HTTPS  ·  API_BASE_URL = https://pcompagent.onrender.com  ·  ?api_key=...
+   v
+Render Web Service (plan Free): un contenedor Docker
+   FastAPI (api.py)
+     |-- /health  /docs                              (públicas)
+     |-- /ask  /approve  /threads/{id}/messages      (api_key, rate limit, timeout, logs)
+     v
+   agente PB2 (src/graph.py, checkpoint en MemorySaver)
+     |-- tools: RAG (logic.responder + chroma/), catálogo CSV, divisas, auxiliares, imagen
+     |
+     |-- DATABASE_URL ------> Render PostgreSQL (plan Free): historial
+     |-- GEMINI_API_KEY ----> Gemini: agente, generación del RAG, embeddings de la consulta, imagen
+     '-- HTTPS -------------> Frankfurter: tipos de cambio (con respaldo local)
 ```
 
-El RAG del PB1 respondía bien a preguntas sueltas, pero no sabía montar un equipo completo, porque eso necesita dos tipos de razonamiento distintos. Por eso usamos dos especialistas:
+El RAG no es un servicio aparte. El índice de ChromaDB (`chroma/`) y el corpus (`data/`) entran en la imagen con el `COPY` del Dockerfile, y la tool lo consulta dentro del mismo proceso.
 
-- `requisitos` se encarga de entender qué necesita el usuario: uso, rendimiento, requisitos de un juego y reparto del presupuesto. Si hace falta, lee la ficha de la imagen o convierte la moneda.
-- `componentes` busca qué piezas reales cumplen esos requisitos y si son compatibles entre sí (socket, tipo de memoria, formato de placa y caja, fuente).
+## 2. Contrato: qué es público y qué lleva api_key
 
-`sintetizar` junta las notas de los dos en un plan con viñetas, y antes de la pausa sumamos los precios en Python y los comparamos con el presupuesto.
+| Método | Ruta | api_key | Qué hace |
+|---|---|---|---|
+| GET | `/health` | No | Comprueba que Postgres responde y devuelve `{"status": "ok", "storage": "postgres"}` |
+| GET | `/docs` | No | Swagger con los schemas |
+| POST | `/ask` | Sí | Un turno del agente (`AskIn` -> `AskOut`) |
+| POST | `/approve` | Sí | HITL: aprobar o rechazar el plan pendiente (`ApproveIn` -> `AskOut`) |
+| GET | `/threads/{thread_id}/messages` | Sí | Historial del hilo leído de Postgres (`list[MessageOut]`) |
 
-El supervisor elige el siguiente paso con el LLM, pero comprobamos en Python que la elección tenga sentido: si la palabra no es un rol válido, si se salta un paso o si repite uno que ya está hecho, decide la regla de respaldo. `MAX_ITER` evita bucles. Si faltan presupuesto y uso, el turno termina con una pregunta y no hay HITL, porque no hay ningún plan real que aprobar.
+`/health` y `/docs` son públicas: Render usa `/health` como health check, y cualquiera puede ver el contrato en Swagger. Todo lo que gasta LLM o lee conversaciones necesita la clave. Los códigos son los del Sprint 15:
 
-Pusimos la pausa antes de `aplicar` porque el plan es una recomendación de compra con dinero de por medio. El modelo propone, la persona aprueba o rechaza (con un motivo si quiere) viendo la suma real, y es Python quien pone `done`. Lo implementamos con `interrupt_before=["aplicar"]` y `MemorySaver`, y se reanuda con `update_state` e `invoke(None)` en el mismo `thread_id`.
+- sin clave o con una clave incorrecta, **401**;
+- sin `API_KEY` configurada en el servicio, **503**;
+- body inválido, **422**;
+- más de `RATE_LIMIT_PER_MINUTE` peticiones por minuto con la misma clave, **429**;
+- un turno que pasa de `ASK_TIMEOUT_SECONDS`, **504**.
 
-## 2. Tools: qué hace cada una y cómo se conecta el RAG
+Lo hemos comprobado en la URL pública: `/health` y `/docs` dan 200, y `/ask` y `/threads/.../messages` sin clave dan 401. El 429 y el 504 los cubren los tests de la API (`tests/test_api.py`) y se ven en local bajando `RATE_LIMIT_PER_MINUTE` y `ASK_TIMEOUT_SECONDS`.
 
-La allowlist está en `src/tools/__init__.py`. El LLM propone la llamada, `ejecutar_tool` valida los argumentos y bloquea cualquier tool que no esté registrada. Cada llamada queda en la traza con `tool`, `args`, `status` y `preview`.
+## 3. Datos: qué hay en Postgres y qué se pierde al reiniciar
 
-| Categoría | Tool | Qué hace |
+Usamos dos tablas, que la API crea al arrancar con `SQLModel.metadata.create_all`:
+
+| Tabla | Columnas | Qué guarda |
 |---|---|---|
-| RAG completo | `RAG_consultar_catalogo` | Llama a `logic.responder()` del PB1 (ChromaDB, embeddings de Gemini, respuesta basada en el contexto y abstención) |
-| Catálogo | `buscar_componentes` | Productos reales del CSV por categoría y rango de precio, con sus especificaciones. Usa `tools/tools.py` |
-| API externa | `convertir_divisa` | API de Frankfurter (tipos del BCE, sin clave). Si no hay red usa `data/divisas_fallback.json` y lo indica con `fuente: fallback` |
-| Auxiliares | `calcular_total_build`, `hora_actual` | Suma de la configuración frente al presupuesto, y fecha y hora |
-| Multimodal | `describir_imagen` | Gemini lee `assets/imagen_demo.jpg`; solo acepta imágenes de `assets/` |
+| `conversations` | `thread_id` (clave primaria), `created_at` | Una fila por conversación |
+| `messages` | `id`, `thread_id` (clave foránea), `role`, `content`, `created_at` | Cada mensaje del usuario y del asistente |
 
-El grafo no sabe nada del RAG: solo ve una tool cuyo docstring explica para qué sirve. La tool llama a `responder(consulta, top_k, modelo)`, que es la API interna del PB1, sin pasar por Streamlit y sin cambiar nada del RAG.
+Cada turno que el agente procesa guarda la pregunta y la respuesta en una sola transacción: o se guardan las dos o ninguna. Las decisiones de HITL también quedan en el historial ("Aprobar plan" o "Rechazar plan" y la respuesta del agente). Un turno que el agente no llega a procesar, por ejemplo por un error de Gemini o por el límite de `max_turns`, no se guarda. Dos `thread_id` distintos nunca mezclan mensajes.
 
-Probamos cada tool por separado, fuera del grafo:
+El checkpoint del grafo sigue en `MemorySaver`, en la memoria del proceso de uvicorn. Si Render reinicia el contenedor (redeploy, cambio de variables, caída o cuando el plan Free lo duerme), se pierde el estado interno del grafo. Un plan que estaba esperando aprobación desaparece y `/approve` responde que no hay nada pendiente. El usuario conserva su historial, pero tiene que volver a pedir el plan. Por eso arrancamos un solo proceso de uvicorn: con varios, cada uno tendría su propia memoria y un `/approve` podría llegar a un proceso que no conoce el plan. Llevar el checkpoint a Postgres resolvería esto, pero queda fuera del alcance del proyecto.
 
-- RAG con una pregunta del corpus ("¿Qué tipo de memoria usa una placa base con socket AM4?"): responde que usan DDR4 y cita `motherboard.csv`.
-- RAG con una pregunta fuera del corpus ("¿Cuál es la capital de Francia?"): dice que el contexto no tiene esa información.
-- API: `700 EUR = 783.51 USD (fecha: 2026-10-23, fuente: api)`. Sin red, el verificador comprueba que responde con el respaldo local.
-- Allowlist: una tool inventada devuelve "Error: tool ... no está permitida" y sale como `blocked` en la traza. `python -m src.verificar_grafo` pasa las 14 comprobaciones.
+## 4. Prueba de vida
 
-## 3. HITL: una aprobación y un rechazo
+Hicimos la prueba contra la URL pública con `verificar_despliegue.py`, que lee la API key de demo del `.env` y no la imprime.
 
-Todo en el mismo hilo, con el pedido "Mira la ficha técnica de la imagen y dime qué placa base y RAM compatibles me recomiendas por menos de 150 USD".
+**1. Turno** (29/11/2026, 22:47:53, hora de España):
 
-**Turno 1 (215 s).** El log muestra supervisor, requisitos, componentes, sintetizar y FINISH. Se usaron `describir_imagen` (Ryzen 5 5600, socket AM4), `buscar_componentes` (placas de 70 a 100 USD y RAM de 40 a 60 USD) y `calcular_total_build`. El plan fue:
+```text
+python verificar_despliegue.py --url https://pcompagent.onrender.com --ask --thread prueba-vida-1
 
-- Placa base: ASRock B450M/ac R2.0, 74,99 USD
-- RAM: Patriot Viper 4 Blackout 16 GB (2x8 GB, DDR4-3600), 40,99 USD
+  GET /health -> 200 {'status': 'ok', 'storage': 'postgres'} (0.4 s)
+  GET /docs -> 200 (0.3 s)
+  POST /ask sin clave -> 401
+  GET /threads/prueba-vida-1/messages sin clave -> 401
+  POST /ask -> 200 en 107 s: done=True pendiente_hitl=False error=None
+     - Placa base: ASRock B450M/ac R2.0 (74.99 USD)
+     - RAM: Patriot Viper 4 Blackout 16 GB (2x8 GB) (40.99 USD)
+  GET /threads/prueba-vida-1/messages -> 200, 2 mensajes
+     [user] 2026-11-29T21:47:53.095685Z Ya tengo un Ryzen con socket AM4, ¿qué placa base y RAM me recomiendas por menos de 150 USD?
+     [assistant] 2026-11-29T21:47:53.095791Z Para actualizar tu equipo con socket AM4 ...
+```
 
-En total 115,98 USD, dentro de los 150. El grafo se quedó en pausa antes de `aplicar` y el chat se bloqueó.
+**2. Redeploy:** *Manual Deploy* en Render, que quedó *Deployed* el 29/11/2026 a las 22:50:49 (GMT+1), tres minutos después del turno.
 
-**Rechazo con el motivo "Como mucho 120 USD".** `aplicar` se ejecuta igualmente, ve que el plan no está aprobado, lo vacía y guarda el motivo en el historial del hilo.
+**3. El historial sigue después del redeploy:**
 
-**Turno 2 (114 s), "Ajústalo a ese límite".** Gracias al checkpointer, el nuevo turno conoce el pedido anterior y el motivo, y el presupuesto pasa a 120 USD. El nuevo plan:
+```text
+python verificar_despliegue.py --url https://pcompagent.onrender.com --thread prueba-vida-1
 
-- ASRock B450M-HDV R4.0, 69,98 USD
-- Timetec PINNACLE Konduit 16 GB (1x16 GB, DDR4-3200), 30,99 USD
+  GET /health -> 200 {'status': 'ok', 'storage': 'postgres'} (0.4 s)
+  GET /threads/prueba-vida-1/messages -> 200, 2 mensajes (0.4 s)
+     [user] 2026-11-29T21:47:53.095685Z Ya tengo un Ryzen con socket AM4, ¿qué placa base y RAM ...
+     [assistant] 2026-11-29T21:47:53.095791Z Para actualizar tu equipo con socket AM4 ...
+OK
+```
 
-En total 100,97 USD.
+El contenedor es nuevo, pero los dos mensajes siguen ahí con la misma marca de tiempo: el historial vive en Postgres y no en el contenedor. La respuesta usa piezas reales del catálogo (las mismas que en las pruebas del PB2), así que las tools y el RAG funcionan dentro de la imagen.
 
-**Aprobación.** `aplicar` cierra con `done=True` y el historial de checkpoints muestra la pausa y el cierre.
+Antes de Render hicimos la misma prueba en local, con la imagen Docker y Postgres en otro contenedor: un turno real de 177 s con `done=True`, y 2 mensajes guardados.
 
-Comprobamos en los CSV que todos los productos y precios existen, y que son compatibles: placas AM4 con memoria DDR4. También vimos que el rechazo con motivo sí cambia el resultado, porque el motivo entra en las preferencias del siguiente turno.
+## 5. Conclusiones de arquitectura y coste
 
-## 4. Multimodal
+**Piezas.** Son tres:
+- un front Streamlit en local;
+- un Web Service de Render con una sola imagen (API, agente y RAG);
+- un PostgreSQL gestionado de Render.
 
-Usamos `assets/imagen_demo.jpg`, una ficha técnica de demostración que hicimos para el proyecto: AMD Ryzen 5 5600, socket AM4, 6 núcleos y 12 hilos, 3,5/4,4 GHz, 65 W, DDR4-3200 en dual channel y 129,99 USD.
+La API va en un solo contenedor porque el agente, las tools y el índice se usan en el mismo turno y en el mismo proceso. Separarlos en servicios añadiría red, latencia, coste y otro deploy, sin aportar nada para un producto de este tamaño.
 
-Probada por separado, la tool devolvió todas las especificaciones correctas y además indicó que la imagen es de demostración.
+El índice va ya construido en `chroma/`. Construirlo en el `docker build` o al arrancar necesitaría la clave de Gemini dentro de la imagen y miles de llamadas de embeddings, que agotarían la cuota gratuita y alargarían cada arranque. La contrapartida es que si cambia el corpus hay que regenerar el índice en local, hacer commit y redesplegar.
 
-Dentro del grafo, el especialista `requisitos` la usó para sacar el socket y el tipo de memoria, y con eso `componentes` filtró placas AM4 y RAM DDR4. Es decir, la imagen cambia de verdad el plan.
+Para que la imagen fuera viable quitamos `torch`, `torchvision`, `transformers` y `sentence-transformers` de `requirements.txt`. Solo se usaban para los embeddings locales opcionales del PB1 y en Linux arrastran varios GB de librerías de CUDA. Sin ellos, la imagen pesa unos 1,9 GB.
 
-## 5. Tres fallos y qué haríamos en la siguiente fase (MLOps)
+**Límite que hemos notado: la latencia y la disponibilidad del LLM.** Un turno completo hace unas 10-15 llamadas a Gemini en la capa gratuita, espaciadas para no pasar del límite de peticiones por minuto. En Render el turno de la prueba tardó **107 s** y en local **177 s**.
 
-1. **Integración tardía de las partes.** Cada uno trabajó en su rama y no juntamos todo hasta el final. Al hacerlo, el Streamlit se había mergeado a `main` sin pasar por `develop` y llamaba a funciones que no existían, y las tools no seguían el formato que esperaba el grafo (otro proveedor de LLM, columnas de CSV con otros nombres). Para la siguiente fase pondríamos un CI en cada PR que ejecute `python -m src.verificar_grafo` y arranque `app.py` con `streamlit.testing`, y acordaríamos por escrito el formato de las tools antes de programarlas.
-2. **Índice vectorial incompleto.** El índice solo tiene CPU, placas base, RAM, cajas y videojuegos; faltan gráficas, fuentes, almacenamiento y las guías. Cuando solo usábamos el RAG, esas piezas salían como "sin dato en el catálogo". Lo resolvimos con `buscar_componentes` sobre los CSV. El siguiente paso sería un proceso de indexado reproducible que compruebe que están todas las categorías, y no guardar el índice (unos 70 MB) en el repositorio sino generarlo al desplegar.
-3. **Cuota y tiempo de respuesta.** Con la API gratuita, `gemini-3-flash` admite 5 peticiones por minuto y 20 al día, y llegamos al límite diario durante las pruebas. Un turno tarda entre 2 y 4 minutos porque espaciamos las llamadas para no recibir errores 429. Lo mitigamos usando `gemini-3.1-flash-lite` para el agente y el RAG, con un limitador por modelo y un reintento que respeta la espera que pide el servidor. En producción mediríamos coste y tiempo por turno (LangSmith u OpenTelemetry), guardaríamos en caché las consultas repetidas al RAG y usaríamos un modelo de pago.
+En la demo eso significa que, después de enviar una pregunta desde el front, hay que esperar casi dos minutos sin respuesta parcial. Por eso dejamos `ASK_TIMEOUT_SECONDS=300` y el front espera 330 s.
 
-Otros límites que hemos visto:
+Además, en una de las pruebas en local Gemini devolvió **503 UNAVAILABLE** ("This model is currently experiencing high demand"). El servicio estaba bien, pero el turno terminó con error y no se guardó. Nuestro código reintenta, pero no puede hacer nada si el modelo no está disponible.
 
-- No comprobamos la compatibilidad de forma estructurada en Python. En una prueba anterior salió RAM DDR5 para una placa AM4 (el plan lo avisaba, pero no lo evitó), y en el turno 2 de arriba eligió un solo módulo de 16 GB aunque la ficha recomienda dual channel. Una tool de compatibilidad que use los campos de socket y tipo de memoria del CSV lo resolvería.
-- `MemorySaver` vive en memoria, así que la pausa HITL se pierde si se reinicia el proceso. El siguiente paso es `SqliteSaver` o Postgres.
-- `tools/agent_rag_tools.py` es un prototipo inicial con otro proveedor de LLM y un agente ReAct propio. No está conectado al agente final, que usa el RAG del PB1.
+No hemos llegado a notar el arranque en frío: en nuestras pruebas `/health` respondía en 0,4 s. Aun así, el plan Free duerme el servicio tras 15 minutos sin tráfico, así que antes de la presentación abrimos `/health` con un minuto de margen.
+
+**Escalado.** Con más usuarios, lo primero sería:
+- subir de plan el Web Service, para tener más RAM y CPU y que no se duerma;
+- pasar Gemini a un plan de pago, para quitar el límite de peticiones por minuto, que es el verdadero cuello de botella.
+
+No montamos varias réplicas ni colas. El `MemorySaver` vive en un proceso, y con varias réplicas los planes pendientes se perderían entre ellas. Antes habría que llevar el checkpoint a Postgres.
+
+**Dos facturas (orden de magnitud).**
+- **Infra:** ahora mismo 0 USD, porque el Web Service y el Postgres son Free. El Postgres Free caduca a los 30 días. Para tener un servicio que no duerma y una base de datos permanente:
+  - Web Service Starter, unos 7 USD al mes;
+  - un Postgres básico, unos 6-20 USD al mes según el tamaño;
+  - en total, del orden de **15-25 USD al mes**.
+- **Tokens de un `/ask`:** estimamos unos 30.000 tokens de entrada y 3.000 de salida por turno completo, por las 10-15 llamadas con el historial y los resultados de las tools. Con `gemini-3.1-flash-lite`, a unos 0,25 USD por millón de tokens de entrada y 1,50 USD por millón de salida, sale a **alrededor de 1 céntimo por turno**. En la capa gratuita no pagamos, pero el límite real es el número de peticiones por minuto y por día.
+
+## 6. Conclusiones de CI/CD
+
+**Qué comprobaríamos antes de cada deploy.** Dos cosas, sin llamar al LLM:
+- **Los tests:**
+  - `python -m unittest tests.test_api` (18 tests, con el agente y Postgres simulados);
+  - `python -m src.verificar_grafo`;
+  - `python verificar_despliegue.py`, que revisa el Dockerfile, las variables de `.env.example`, que el RAG esté en la imagen y que no haya secretos versionados.
+- **Un `docker build`.**
+
+Los dos fallos más serios de este proyecto (sección 7) los habría parado este paso. No hemos montado GitHub Actions, pero sería un workflow con estos dos jobs en cada PR a `develop`.
+
+**Dónde están los secretos.** `GEMINI_API_KEY`, `API_KEY` y `DATABASE_URL` están solo en dos sitios:
+- en el `.env` local de cada uno, que está en `.gitignore` y en `.dockerignore`;
+- en el panel *Environment* del servicio de Render.
+
+No van al repositorio porque cualquiera con acceso podría gastar nuestra cuota o leer la base de datos, y un secreto que llega al historial de git sigue ahí aunque se borre después. Tampoco van a los logs: la API quita la query string (donde va `api_key`) del access log, y nuestra línea por petición solo guarda método, ruta, `thread_id`, status y `duration_ms`. Para el despliegue usamos una `API_KEY` de demo distinta de la de desarrollo.
+
+**Cómo desplegamos.** Integramos con PRs en `develop`. Cuando `develop` levanta la API en Docker en local y pasa `verificar_despliegue.py`, hacemos una PR de `develop` a `main`. Render tiene auto-deploy sobre `main`: cada merge construye la imagen y la publica.
+
+Un rollback, en nuestro caso, es volver al deploy anterior desde la pestaña *Events* de Render, o revertir el commit en `main` para que Render redespliegue la versión buena. El historial no se ve afectado, porque está en Postgres.
+
+**Desarrollo frente a producción.** El código y la imagen son los mismos; cambian las variables:
+
+| | En local | En Render |
+|---|---|---|
+| Postgres | Un contenedor Docker (`127.0.0.1` con uvicorn, `host.docker.internal` desde el contenedor de la API) | La *Internal Database URL* del Postgres gestionado |
+| `API_KEY` | La de desarrollo de cada uno | La de demo |
+| `RATE_LIMIT_PER_MINUTE` y `ASK_TIMEOUT_SECONDS` | Valores bajos para probar el 429 y el 504 | Valores holgados: 30 y 300 s |
+
+## 7. Tres fallos y qué haríamos después
+
+1. **Los merges entre ramas rompieron cosas que funcionaban por separado.** Hubo tres casos:
+   - Al resolver el conflicto de `api.py` entre la parte de Postgres y la de seguridad, se perdió toda la integración con la base de datos: no había historial ni ruta `/messages`.
+   - La parte de seguridad usaba un logger que no estaba definido, y todas las rutas devolvían 500, incluida `/health`.
+   - Un merge antiguo de `main` a `develop` había dejado roto el `app.py` del PB2.
+
+   Lo detectamos al probar `develop` en Docker, no antes. **Después:** un CI que pase los tests y el `docker build` en cada PR, y no mergear una PR sin pasar los tests en local.
+2. **Dependemos de la capa gratuita de Gemini.** Los turnos tardan casi dos minutos y en algún momento el modelo no estaba disponible (503). En una demo eso es el punto más frágil del sistema. **Después:** una clave de pago para la demo, un modelo de respaldo configurado con `AGENTE_GEMINI_MODEL` y medir los tokens reales por turno.
+3. **Un reinicio pierde el plan pendiente de aprobación,** porque el checkpoint del grafo está en `MemorySaver`. Si Render redespliega o duerme el servicio mientras alguien decide si aprueba el plan, ese plan desaparece aunque el historial se conserve. **Después:** un checkpointer de LangGraph sobre el mismo Postgres, que además permitiría tener más de una réplica.
+
+También tuvimos errores de configuración que nos costaron tiempo, aunque se resolvían con una línea:
+- `DATABASE_URL` mal copiada en Render (con `https://`);
+- `GEMINI_API_KEY` vacía en el `.env`;
+- el contenedor de Postgres local parado tras reiniciar Docker Desktop.
+
+Ahora `verificar_despliegue.py` y los mensajes de error de la API los hacen más fáciles de detectar.
